@@ -50,6 +50,19 @@ router.post('/', protect, async (req, res) => {
       }
     };
 
+    const runFallback = async () => {
+      const engineReport = buildAnalyticsEngineReport(user.name, cs, recentMatches, overallSR, overallAvg, avgImpact, dismissalSummary);
+      for (const section of engineReport) {
+        await streamText(section);
+        if (res.writableEnded) break;
+        await new Promise((r) => setTimeout(r, 80));
+      }
+      if (!res.writableEnded) {
+        res.write(`data: ${JSON.stringify({ done: true })}\n\n`);
+        res.end();
+      }
+    };
+
     // ── Check if we have a valid Claude API key ──
     const apiKey = process.env.CLAUDE_API_KEY || '';
     const hasValidKey =
@@ -60,53 +73,56 @@ router.post('/', protect, async (req, res) => {
     if (!hasValidKey) {
       // ── ANALYTICS ENGINE MODE ──
       console.log('⚠️  No valid CLAUDE_API_KEY – using Analytics Engine');
-      const engineReport = buildAnalyticsEngineReport(user.name, cs, recentMatches, overallSR, overallAvg, avgImpact, dismissalSummary);
-
-      for (const section of engineReport) {
-        await streamText(section);
-        if (res.writableEnded) break;
-        await new Promise((r) => setTimeout(r, 80));
-      }
-
-      if (!res.writableEnded) {
-        res.write(`data: ${JSON.stringify({ done: true })}\n\n`);
-        res.end();
-      }
+      await runFallback();
       return;
     }
 
     // ── LIVE MODE: Claude API streaming ──
-    const Anthropic = require('@anthropic-ai/sdk');
-    const client = new Anthropic({ apiKey });
+    try {
+      const Anthropic = require('@anthropic-ai/sdk');
+      const client = new Anthropic({ apiKey });
+      const prompt = buildPrompt(user, cs, recentMatches, overallAvg, overallSR, dismissalSummary, avgImpact);
 
-    const prompt = buildPrompt(user, cs, recentMatches, overallAvg, overallSR, dismissalSummary, avgImpact);
+      let hasSentClaudeText = false;
 
-    const stream = client.messages.stream({
-      model:      'claude-opus-4-5',
-      max_tokens: 1500,
-      messages:   [{ role: 'user', content: prompt }],
-    });
+      const stream = client.messages.stream({
+        model:      'claude-3-5-sonnet-20240620',
+        max_tokens: 1500,
+        messages:   [{ role: 'user', content: prompt }],
+      });
 
-    stream.on('text', (text) => {
-      if (!res.writableEnded) res.write(`data: ${JSON.stringify({ text })}\n\n`);
-    });
+      stream.on('text', (text) => {
+        hasSentClaudeText = true;
+        if (!res.writableEnded) res.write(`data: ${JSON.stringify({ text })}\n\n`);
+      });
 
-    stream.on('error', (err) => {
-      console.error('Claude stream error:', err.message);
+      stream.on('error', async (err) => {
+        console.error('Claude stream error:', err.message);
+        if (!hasSentClaudeText && !res.writableEnded) {
+          console.log('⚠️  Claude failed before streaming. Falling back to Analytics Engine.');
+          await runFallback();
+        } else if (!res.writableEnded) {
+          res.write(`data: ${JSON.stringify({ text: '\n\n[Connection interrupted. Presenting partial report.]' })}\n\n`);
+          res.write(`data: ${JSON.stringify({ done: true })}\n\n`);
+          res.end();
+        }
+      });
+
+      stream.on('finalMessage', () => {
+        if (!res.writableEnded) {
+          res.write(`data: ${JSON.stringify({ done: true })}\n\n`);
+          res.end();
+        }
+      });
+
+      req.on('close', () => { try { stream.abort(); } catch (_) {} });
+    } catch (claudeErr) {
+      console.error('Claude setup error:', claudeErr.message);
       if (!res.writableEnded) {
-        res.write(`data: ${JSON.stringify({ error: 'AI service error: ' + err.message })}\n\n`);
-        res.end();
+        console.log('⚠️  Claude setup failed. Falling back to Analytics Engine.');
+        await runFallback();
       }
-    });
-
-    stream.on('finalMessage', () => {
-      if (!res.writableEnded) {
-        res.write(`data: ${JSON.stringify({ done: true })}\n\n`);
-        res.end();
-      }
-    });
-
-    req.on('close', () => { try { stream.abort(); } catch (_) {} });
+    }
 
   } catch (err) {
     console.error('AI Scout error:', err.message);
